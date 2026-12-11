@@ -1,0 +1,16 @@
+// use prisma-8
+
+enum CallRoomStatus {
+  WAITING
+  ACTIVE
+  CLOSED
+}
+
+model CallRoom {
+  id        String         @id @onCreate(uuid())
+  code      String         @unique
+  status    CallRoomStatus @default(WAITING)
+  createdAt DateTime       @default(now())
+  expiresAt DateTime
+  endedAt   DateTime?
+}
