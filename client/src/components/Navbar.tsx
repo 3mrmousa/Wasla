@@ -7,9 +7,11 @@ export default function Navbar({ roomCode }: NavbarProps) {
     <header className="border-b border-slate-800/80 bg-slate-950/80 backdrop-blur">
       <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-3.5 sm:px-6">
         <div className="flex items-center gap-2.5">
-          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500 font-bold text-white shadow-sm shadow-indigo-500/30">
-            W
-          </span>
+          <img
+            src="/logo.svg"
+            alt="Wasla logo"
+            className="h-8 w-8 rounded-lg shadow-sm shadow-indigo-500/30"
+          />
           <span className="text-lg font-semibold tracking-tight text-white">
             Wasla
           </span>
