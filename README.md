@@ -6,17 +6,18 @@ A hands-on demo project built to explore and learn **WebRTC** and **Docker** und
 
 ## Features
 
-- **Temporary 9-digit rooms** — Create a call room with one click (no accounts required) and share the 9-digit code.
-- **One-time-use rooms** — Rooms transition `WAITING` → `ACTIVE` → `CLOSED` in PostgreSQL and close permanently once an active call ends (with a 24-hour expiration TTL for unused rooms).
+- **Temporary 9-digit rooms** — Create a call room with one click (no accounts required) using cryptographically generated 9-digit codes (`node:crypto`).
+- **One-time-use room lifecycle** — Rooms transition `WAITING` → `ACTIVE` → `CLOSED` in PostgreSQL and close permanently once an active call ends, with a 24-hour expiration TTL for unused rooms.
 - **Direct P2P audio & video** — Media streams directly between browsers via native WebRTC APIs while Express + Socket.IO handle room state and signaling only.
 - **In-call controls** — Mute/unmute mic, toggle camera, and toggle screen sharing (mutually exclusive with camera, automatically restoring the camera when stopping from the browser's built-in sharing bar).
-- **One-command Docker stack** — Runs PostgreSQL 16, Node.js/Express/Socket.IO, and React/Nginx together on `http://localhost:8080` with same-origin routing (no CORS issues).
+- **Validated & structured API** — Zod request validation (`validate.middleware.ts`), centralized error handling (`AppError` + `error.middleware.ts`), and layered module architecture (`routes` → `controller` → `service` → `repository`).
+- **One-command Docker stack** — Runs PostgreSQL 16 (with healthcheck & persistent volume), Node.js/Express/Socket.IO, and a multi-stage React + Nginx container on `http://localhost:8080` with same-origin routing (no CORS issues).
 
 ## Architecture
 
 ```text
 Browser (http://localhost:8080)
-  └── Nginx (client container)
+  └── Nginx (client container, port 80 -> 127.0.0.1:8080)
         ├── /            -> Static React + Vite build (dist/)
         ├── /api/*       -> Express 5 REST API (server:5000) -> PostgreSQL 16 (postgres:5432)
         └── /socket.io/* -> Socket.IO Signaling (server:5000, WebSocket upgrade)
@@ -24,31 +25,85 @@ Browser (http://localhost:8080)
 Browser A <====== Direct P2P Audio / Video / Screen (WebRTC + STUN) ======> Browser B
 ```
 
-### API & Signaling Overview
+### How WebRTC Works in Wasla
 
-- **REST API (`/api/rooms`, `/api/health`)**
-  - `GET /api/health` — Health check
-  - `POST /api/rooms` — Create a new 9-digit room (`WAITING`)
-  - `GET /api/rooms/:code` — Validate room availability before joining
-  - `PATCH /api/rooms/:code/close` — Manually close a room (`CLOSED`)
-- **Socket.IO Events**
-  - `join_room` / `room_joined` / `peer_joined` / `room_error`
-  - `webrtc_offer` / `webrtc_answer` / `webrtc_ice_candidate`
-  - `leave_room` / `disconnect` / `peer_left`
+1. **Signaling:** Both peers join the same Socket.IO room (`join_room`) using the 9-digit code. When the 2nd peer joins, the server marks the room `ACTIVE` and notifies Peer 1 (`peer_joined`).
+2. **SDP Handshake:** Peer 1 creates an offer (`webrtc_offer`), Peer 2 replies with an answer (`webrtc_answer`), and both exchange Trickle ICE candidates (`webrtc_ice_candidate`, queued until `remoteDescription` is set).
+3. **STUN Traversal:** Uses `stun:stun.l.google.com:19302` to discover public network paths.
+4. **Screen Sharing:** Uses `videoSender.replaceTrack(screenTrack)` to swap camera ↔ screen live without WebRTC renegotiation or server changes.
+
+## Database Schema (`CallRoom`)
+
+Defined in `server/src/prisma/contract.prisma` (Prisma 8 ORM):
+
+| Field | Type | Notes |
+| :--- | :--- | :--- |
+| `id` | `String` | Primary key, generated via `@onCreate(uuid())` |
+| `code` | `String` | Unique 9-digit room code |
+| `status` | `CallRoomStatus` | `WAITING` (default) → `ACTIVE` → `CLOSED` |
+| `createdAt` | `DateTime` | Defaults to `now()` |
+| `expiresAt` | `DateTime` | 24 hours from creation |
+| `endedAt` | `DateTime?` | Timestamp set when the room closes |
+
+## API & Socket.IO Reference
+
+### REST Endpoints
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/health` | Health check (`{ status: "ok", engine: "Prisma 8", socket: "ready" }`) |
+| `POST` | `/api/rooms` | Creates a new 9-digit room (`WAITING`) with 24h expiry |
+| `GET` | `/api/rooms/:code` | Validates a 9-digit room (returns `404` if missing, `410` if closed/active/expired) |
+| `PATCH` | `/api/rooms/:code/close` | Marks a room `CLOSED` and sets `endedAt` |
+
+### Socket.IO Events
+
+| Direction | Event | Payload | Purpose |
+| :--- | :--- | :--- | :--- |
+| Client → Server | `join_room` | `{ code }` | Validates room, enforces 2-peer cap, joins room |
+| Server → Client | `room_joined` | `{ code, peersCount }` | Confirms join (`1` = waiting, `2` = connecting) |
+| Server → Client | `peer_joined` | `{ socketId }` | Notifies Peer 1 to create and send the WebRTC offer |
+| Bidirectional | `webrtc_offer` | `{ code, offer }` | Relays SDP offer from Peer 1 to Peer 2 |
+| Bidirectional | `webrtc_answer` | `{ code, answer }` | Relays SDP answer from Peer 2 to Peer 1 |
+| Bidirectional | `webrtc_ice_candidate` | `{ code, candidate }` | Relays ICE candidates between peers |
+| Client → Server | `leave_room` / `disconnect` | — | Leaves room, notifies peer, closes `ACTIVE` room in DB |
+| Server → Client | `peer_left` | `{ socketId }` | Notifies the remaining peer that the call ended |
+| Server → Client | `room_error` | `{ message }` | Reports invalid, full, closed, or expired room errors |
 
 ## Tech Stack
 
-- **Client (`client/`):** React 19, TypeScript, Vite, Tailwind CSS v4, Socket.IO Client, WebRTC API, Nginx
-- **Server (`server/`):** Node.js 24, Express 5, Socket.IO, Zod, Prisma 8 ORM, PostgreSQL 16
+- **Client (`client/`):** React 19, TypeScript, Vite 8, Tailwind CSS v4, Socket.IO Client, WebRTC API, Oxlint, Nginx
+- **Server (`server/`):** Node.js 24, TypeScript, Express 5, Socket.IO 4, Zod 4, Prisma 8 ORM (`@prisma/orm-postgres`), PostgreSQL 16
 - **Infrastructure:** Docker, Docker Compose
 
 ## Project Structure
 
 ```text
 Wasla/
-├── client/                # React + Vite frontend, useWebRTC hook, Nginx config & Dockerfile
-├── server/                # Express REST API, Socket.IO signaling, Prisma 8 ORM & Dockerfile
-├── docker-compose.yml     # Full stack orchestration (PostgreSQL + Server + Client)
+├── client/
+│   ├── public/                # Custom Wasla favicon.svg & logo.svg
+│   ├── src/
+│   │   ├── components/        # Navbar, Lobby, CallRoom, Footer
+│   │   ├── hooks/             # useWebRTC.ts (media, RTCPeerConnection, signaling, toggles)
+│   │   ├── lib/               # api.ts (REST client), socket.ts (Socket.IO singleton)
+│   │   ├── App.tsx
+│   │   ├── main.tsx
+│   │   └── index.css          # Tailwind CSS v4 entry
+│   ├── Dockerfile             # Multi-stage Node 24 -> Nginx Alpine build
+│   └── nginx.conf             # Static serving + /api and /socket.io reverse proxy
+├── server/
+│   ├── src/
+│   │   ├── middleware/        # validate.middleware.ts, error.middleware.ts
+│   │   ├── modules/
+│   │   │   ├── health/        # health.routes.ts
+│   │   │   └── rooms/         # room.{routes,controller,service,repository,zod}.ts
+│   │   ├── prisma/            # contract.prisma, contract.json, contract.d.ts, db.ts
+│   │   ├── socket/            # socket.server.ts, socket.handlers.ts
+│   │   ├── utils/             # generateRoomCode.ts, AppError.ts, asyncHandler.ts
+│   │   └── server.ts          # Express + HTTP server + Socket.IO + DB entry point
+│   ├── prisma.config.ts
+│   └── Dockerfile             # Node 24 Alpine image with tsc check & tsx runtime
+├── docker-compose.yml         # PostgreSQL 16 + Server + Client orchestration
 └── README.md
 ```
 
@@ -139,3 +194,13 @@ docker compose down -v           # Stop containers and wipe database volume
 1. Open the app URL (`http://localhost:8080` with Docker, or `http://localhost:5173` locally) in **Window A**, click **Start New Call**, allow camera/mic, and copy the 9-digit room code.
 2. Open the same URL in **Window B**, enter the 9-digit code, and click **Join Call**.
 3. Both peers connect directly via WebRTC; ending the call closes the room so the code cannot be reused.
+
+## Available Scripts
+
+- **`server/`:** `npm run dev` (`tsx watch`), `npm run build` (`tsc`), `npm run contract:emit` (`prisma contract emit`)
+- **`client/`:** `npm run dev` (`vite`), `npm run build` (`tsc -b && vite build`), `npm run lint` (`oxlint`), `npm run preview`
+
+## Notes & Limitations
+
+- **NAT Traversal:** Configured with Google's public STUN server (`stun:stun.l.google.com:19302`). Calls across strict corporate or symmetric cellular NATs require adding a **TURN** server to `ICE_SERVERS` in `client/src/hooks/useWebRTC.ts`.
+- **HTTPS Requirement:** Browsers only allow `navigator.mediaDevices.getUserMedia` on `localhost` or **HTTPS** origins — production deployments must be served over HTTPS/WSS.
